@@ -9,11 +9,14 @@ from tornado.web import HTTPError
 from traitlets.config import LoggingConfigurable
 from traitlets import Float
 
+from ..events import JSD_ROOM_EVENT_URI
+
 if TYPE_CHECKING:
     from typing import Any, Coroutine, Literal
     from .yroom import YRoom
     from jupyter_server_fileid.manager import BaseFileIdManager  # type: ignore
     from jupyter_server.services.contents.manager import ContentsManager
+    from jupyter_events import EventLogger
     from ..outputs.manager import OutputsManager
 
 class YRoomFileAPI(LoggingConfigurable):
@@ -148,6 +151,13 @@ class YRoomFileAPI(LoggingConfigurable):
         return self.parent.outputs_manager
 
     @property
+    def event_logger(self) -> EventLogger:
+        """
+        Returns the Jupyter Server's Event Logger.
+        """
+        return self.parent.event_logger
+
+    @property
     def content_loaded(self) -> bool:
         """
         Immediately returns whether the YDoc content is loaded.
@@ -192,12 +202,31 @@ class YRoomFileAPI(LoggingConfigurable):
 
         # Load the content of the file from the path
         self.log.info(f"Loading content for room ID '{self.room_id}', found at path: '{path}'.")
-        async with self._content_lock:
-            file_data = await ensure_async(self.contents_manager.get(
-                path,
-                type=self.file_type,
-                format=self.file_format
-            ))
+        # content_manager.get can fail in any number of ways, protect with a broad try/except
+        try:
+            async with self._content_lock:
+                file_data = await ensure_async(self.contents_manager.get(
+                    path,
+                    type=self.file_type,
+                    format=self.file_format
+                ))
+        except Exception as err:
+            self.log.error(f"Failed to load content for room '{self.room_id}' at path '{path}': {err}")
+
+            # Emit event to Jupyter event bus
+            try:
+                event_data = {
+                    "level": "ERROR",
+                    "room": self.room_id,
+                    "path": path,
+                    "action": "load",
+                    "msg": f"Failed to load file: {str(err)}"
+                }
+                self.event_logger.emit(schema_id=JSD_ROOM_EVENT_URI, data=event_data)
+            except Exception:
+                self.log.exception("Failed to emit error event to event bus")
+
+            return
 
         if self.file_type == "notebook":
             self.log.info(f"Processing outputs for loaded notebook: '{self.room_id}'.")
